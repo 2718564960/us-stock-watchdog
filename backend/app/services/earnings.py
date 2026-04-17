@@ -1,0 +1,176 @@
+"""下次财报日服务。
+
+数据来自 yfinance 的 Ticker.calendar / earnings_dates。
+提供：
+- 下次财报日期（UTC + 北京时间字符串）
+- 距今天还有多少个自然日
+- 是否在"财报临近窗口"（默认 7 天）——交给 signal_engine 做硬过滤
+
+yfinance 的 calendar 字段历史上变化较大，实现里按优先级尝试多种字段。
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, timedelta, timezone
+from threading import Lock
+
+import yfinance as yf
+
+
+EARNINGS_CACHE_SECONDS = max(300, int(os.getenv("EARNINGS_CACHE_SECONDS", "21600")))  # 默认 6 小时
+EARNINGS_NEAR_DAYS = max(1, int(os.getenv("EARNINGS_NEAR_DAYS", "7")))
+
+# 北京时间固定 UTC+8
+_BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+@dataclass
+class EarningsSnapshot:
+    symbol: str
+    next_earnings_date_utc: str | None      # "2026-04-23" 或 "2026-04-23 16:30 UTC"
+    next_earnings_beijing: str | None       # "2026-04-24 00:30"（北京时间）
+    days_until: int | None                  # 距今自然日
+    is_near: bool                           # days_until <= EARNINGS_NEAR_DAYS
+    status: str                             # ok / missing / error
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+_CACHE: dict[str, tuple[datetime, EarningsSnapshot]] = {}
+_LOCK = Lock()
+
+
+def _normalize_to_datetime(raw) -> datetime | None:
+    """yfinance 返回的可能是 date / datetime / pd.Timestamp / 字符串，统一为 datetime。"""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day)
+    try:
+        # pandas Timestamp 有 to_pydatetime
+        if hasattr(raw, "to_pydatetime"):
+            return raw.to_pydatetime()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return datetime.fromisoformat(str(raw))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _extract_next_earnings(ticker: yf.Ticker) -> datetime | None:
+    """按优先级尝试多个字段，返回 UTC naive / aware datetime。"""
+    today = datetime.now()
+
+    # 1) Ticker.calendar，可能是 dict 也可能是 DataFrame
+    try:
+        cal = ticker.calendar
+        if isinstance(cal, dict):
+            raw = cal.get("Earnings Date")
+            if isinstance(raw, (list, tuple)) and raw:
+                dt = _normalize_to_datetime(raw[0])
+                if dt and dt >= today - timedelta(days=1):
+                    return dt
+            else:
+                dt = _normalize_to_datetime(raw)
+                if dt and dt >= today - timedelta(days=1):
+                    return dt
+        elif cal is not None and hasattr(cal, "empty") and not cal.empty:
+            try:
+                raw = cal.iloc[0, 0]
+                dt = _normalize_to_datetime(raw)
+                if dt and dt >= today - timedelta(days=1):
+                    return dt
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 2) Ticker.earnings_dates，DataFrame，index 是时间，取第一个 >= 今天的
+    try:
+        ed = ticker.earnings_dates
+        if ed is not None and hasattr(ed, "empty") and not ed.empty:
+            future = [idx for idx in ed.index if _normalize_to_datetime(idx) and _normalize_to_datetime(idx) >= today - timedelta(days=1)]
+            if future:
+                # 取最近一个
+                future.sort()
+                return _normalize_to_datetime(future[0])
+    except Exception:  # noqa: BLE001
+        pass
+
+    return None
+
+
+def _format_beijing(dt: datetime) -> str:
+    # 若 dt 没有时区信息，默认当作 US/Eastern 财报公告时段，这里简化处理：
+    # 没有时区则直接视为"美国时区的日期"转北京时间就是 +12 小时左右
+    # 但 yfinance 大部分情况给的就是 naive datetime，我们直接按"日期"展示就好。
+    if dt.tzinfo is None:
+        # 只有日期信息时，北京时间也按同一天展示
+        return dt.strftime("%Y-%m-%d") + "（当地交易日）"
+    beijing = dt.astimezone(_BEIJING_TZ)
+    return beijing.strftime("%Y-%m-%d %H:%M")
+
+
+def _compute(symbol: str) -> EarningsSnapshot:
+    try:
+        ticker = yf.Ticker(symbol)
+        dt = _extract_next_earnings(ticker)
+        if dt is None:
+            return EarningsSnapshot(
+                symbol=symbol,
+                next_earnings_date_utc=None, next_earnings_beijing=None,
+                days_until=None, is_near=False, status="missing",
+            )
+
+        # 计算 days_until：按"日期"粒度
+        today = date.today()
+        target_date = dt.date() if isinstance(dt, datetime) else dt
+        days_until = (target_date - today).days
+
+        utc_text = (
+            dt.strftime("%Y-%m-%d %H:%M UTC") if dt.tzinfo else dt.strftime("%Y-%m-%d")
+        )
+        beijing_text = _format_beijing(dt)
+
+        return EarningsSnapshot(
+            symbol=symbol,
+            next_earnings_date_utc=utc_text,
+            next_earnings_beijing=beijing_text,
+            days_until=days_until,
+            is_near=(0 <= days_until <= EARNINGS_NEAR_DAYS),
+            status="ok",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return EarningsSnapshot(
+            symbol=symbol,
+            next_earnings_date_utc=None, next_earnings_beijing=None,
+            days_until=None, is_near=False, status="error", error=str(exc),
+        )
+
+
+def get_earnings(symbol: str) -> EarningsSnapshot:
+    now = datetime.now()
+    with _LOCK:
+        cached = _CACHE.get(symbol)
+        if cached and now - cached[0] < timedelta(seconds=EARNINGS_CACHE_SECONDS):
+            return cached[1]
+    snap = _compute(symbol)
+    with _LOCK:
+        if snap.status == "ok":
+            _CACHE[symbol] = (now, snap)
+        else:
+            cached = _CACHE.get(symbol)
+            if cached:
+                return cached[1]
+    return snap
+
+
+def get_earnings_batch(symbols: list[str]) -> dict[str, EarningsSnapshot]:
+    return {s: get_earnings(s) for s in symbols}
