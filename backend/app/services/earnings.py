@@ -65,42 +65,50 @@ def _normalize_to_datetime(raw) -> datetime | None:
 
 
 def _extract_next_earnings(ticker: yf.Ticker) -> datetime | None:
-    """按优先级尝试多个字段，返回 UTC naive / aware datetime。"""
-    today = datetime.now()
+    """优先返回带时区的精确时间；退化时返回仅日期的 naive datetime。"""
+    today_utc = datetime.now(timezone.utc)
+    cutoff = today_utc - timedelta(days=1)
 
-    # 1) Ticker.calendar，可能是 dict 也可能是 DataFrame
+    # 1) Ticker.earnings_dates —— 带时区，精度到分钟，优先使用
+    try:
+        ed = ticker.earnings_dates
+        if ed is not None and hasattr(ed, "empty") and not ed.empty:
+            future: list[datetime] = []
+            for idx in ed.index:
+                dt = _normalize_to_datetime(idx)
+                if dt is None:
+                    continue
+                cmp_dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+                if cmp_dt >= cutoff:
+                    future.append(dt)
+            if future:
+                future.sort(key=lambda d: d if d.tzinfo else d.replace(tzinfo=timezone.utc))
+                return future[0]
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 2) Ticker.calendar —— 通常只有日期，作为兜底
     try:
         cal = ticker.calendar
+        today_naive = datetime.now()
         if isinstance(cal, dict):
             raw = cal.get("Earnings Date")
             if isinstance(raw, (list, tuple)) and raw:
                 dt = _normalize_to_datetime(raw[0])
-                if dt and dt >= today - timedelta(days=1):
+                if dt and dt >= today_naive - timedelta(days=1):
                     return dt
             else:
                 dt = _normalize_to_datetime(raw)
-                if dt and dt >= today - timedelta(days=1):
+                if dt and dt >= today_naive - timedelta(days=1):
                     return dt
         elif cal is not None and hasattr(cal, "empty") and not cal.empty:
             try:
                 raw = cal.iloc[0, 0]
                 dt = _normalize_to_datetime(raw)
-                if dt and dt >= today - timedelta(days=1):
+                if dt and dt >= today_naive - timedelta(days=1):
                     return dt
             except Exception:  # noqa: BLE001
                 pass
-    except Exception:  # noqa: BLE001
-        pass
-
-    # 2) Ticker.earnings_dates，DataFrame，index 是时间，取第一个 >= 今天的
-    try:
-        ed = ticker.earnings_dates
-        if ed is not None and hasattr(ed, "empty") and not ed.empty:
-            future = [idx for idx in ed.index if _normalize_to_datetime(idx) and _normalize_to_datetime(idx) >= today - timedelta(days=1)]
-            if future:
-                # 取最近一个
-                future.sort()
-                return _normalize_to_datetime(future[0])
     except Exception:  # noqa: BLE001
         pass
 
@@ -129,13 +137,17 @@ def _compute(symbol: str) -> EarningsSnapshot:
                 days_until=None, is_near=False, status="missing",
             )
 
-        # 计算 days_until：按"日期"粒度
-        today = date.today()
-        target_date = dt.date() if isinstance(dt, datetime) else dt
-        days_until = (target_date - today).days
+        # 计算 days_until：按"北京时间日期"粒度（带时区时）
+        today_bj = datetime.now(_BEIJING_TZ).date()
+        if dt.tzinfo is not None:
+            target_date = dt.astimezone(_BEIJING_TZ).date()
+        else:
+            target_date = dt.date()
+        days_until = (target_date - today_bj).days
 
         utc_text = (
-            dt.strftime("%Y-%m-%d %H:%M UTC") if dt.tzinfo else dt.strftime("%Y-%m-%d")
+            dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            if dt.tzinfo else dt.strftime("%Y-%m-%d")
         )
         beijing_text = _format_beijing(dt)
 
