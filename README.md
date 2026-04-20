@@ -16,6 +16,28 @@
 
 ---
 
+## 🚀 懒人模式：双击即用（推荐）
+
+**不会写代码、也不想装 Python？没关系。** 项目已经打包成一个单独的 exe 文件，Windows 用户双击就能用：
+
+### 三步启动
+
+1. **下载 exe**：点这个链接直接下载 👉 [**dist/us-stock-watchdog.exe**](./dist/us-stock-watchdog.exe)（约 41 MB）
+2. **双击运行**：把 exe 放到任意文件夹，双击它
+3. **看板自动打开**：会弹出一个黑色控制台窗口（不要关），浏览器会自动打开本地看板页面
+
+> - 首次启动 15-30 秒（解压依赖 + 拉取数据），之后关了再开大约 10-15 秒
+> - 关黑色窗口 = 停止程序
+> - 自选股会保存在 exe 同目录的 `data\user_watchlist.json`，升级时只要换 exe、保留这个文件就行
+> - 如果 Windows Defender 报"未知应用"，点 **更多信息 → 仍要运行** 即可（PyInstaller 打包的 exe 常见误报，不是病毒）
+> - 也可以到 [**Releases 页面**](../../releases) 下载历史版本
+
+### 懒人模式的能力 = 开发模式的能力
+
+exe 里内置了**完整的美股 7 姐妹 + 台积电看板**、**多因子打分**、**财报倒计时**、**自选股添加**。打开就能用，无需任何配置。
+
+---
+
 ## 功能一览
 
 - **实时行情看板**：通过 CNBC 批量接口拉取 Mag7 + TSM + QQQ + SOXX，60 秒刷新一次，抓取失败会自动回退到上一次成功数据。
@@ -66,6 +88,30 @@ conda create -n watchdog python=3.11 -y
 conda activate watchdog
 python -m pip install -r requirements.txt
 ```
+
+---
+
+## 发给朋友用（双击启动，不装环境）
+
+如果你想把本项目打包成一个 Windows 可执行文件，送给不懂 Python 的朋友，让他**双击即用**：
+
+```powershell
+# 在项目根目录执行（只有你本人打包时需要跑一次）
+.\build.ps1
+```
+
+打包完成后会在 `dist\us-stock-watchdog.exe` 生成一个**单独的 exe 文件**（约 40 MB）。把这个 exe 直接发给对方即可：
+
+1. 对方把 exe 放到任意目录（建议新建一个文件夹，后续会生成 `data/` 存自选股）
+2. 双击 `us-stock-watchdog.exe`
+3. 控制台窗口会打印本地地址，**浏览器会自动打开看板**
+4. 关闭控制台窗口 = 停止服务
+
+对方**不需要安装 Python、pip、任何依赖**。自选股会保存在 exe 同级的 `data\user_watchlist.json`。
+
+> 首次启动需要 15-30 秒（PyInstaller 会把程序解压到临时目录 + yfinance 热身），之后关闭再双击大约 10-15 秒。
+>
+> Windows Defender 偶尔会把 PyInstaller 单文件 exe 误报为"未知应用"，点"更多信息" → "仍要运行"即可。想彻底避免可以给 exe 做**代码签名**（需要证书），或把打包模式从"单文件"改成"文件夹"（见 `app.spec`）。
 
 ---
 
